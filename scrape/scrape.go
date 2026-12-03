@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -606,7 +608,7 @@ func (sp *scrapePool) refreshTargetLimitErr() error {
 	}
 	if l := len(sp.activeTargets); l > int(sp.config.TargetLimit) {
 		sp.metrics.targetScrapePoolExceededTargetLimit.Inc()
-		return fmt.Errorf("target_limit exceeded (number of targets: %d, limit: %d)", l, sp.config.TargetLimit)
+		return fmt.Errorf("%w (number of targets: %d, limit: %d)", errTargetLimit, l, sp.config.TargetLimit)
 	}
 	return nil
 }
@@ -630,7 +632,7 @@ func verifyLabelLimits(lset labels.Labels, limits *labelLimits) error {
 	if limits.labelLimit > 0 {
 		nbLabels := lset.Len()
 		if nbLabels > limits.labelLimit {
-			return fmt.Errorf("label_limit exceeded (metric: %.50s, number of labels: %d, limit: %d)", met, nbLabels, limits.labelLimit)
+			return fmt.Errorf("%w (metric: %.50s, number of labels: %d, limit: %d)", errLabelLimit, met, nbLabels, limits.labelLimit)
 		}
 	}
 
@@ -642,14 +644,14 @@ func verifyLabelLimits(lset labels.Labels, limits *labelLimits) error {
 		if limits.labelNameLengthLimit > 0 {
 			nameLength := len(l.Name)
 			if nameLength > limits.labelNameLengthLimit {
-				return fmt.Errorf("label_name_length_limit exceeded (metric: %.50s, label name: %.50s, length: %d, limit: %d)", met, l.Name, nameLength, limits.labelNameLengthLimit)
+				return fmt.Errorf("%w (metric: %.50s, label name: %.50s, length: %d, limit: %d)", errLabelNameLengthLimit, met, l.Name, nameLength, limits.labelNameLengthLimit)
 			}
 		}
 
 		if limits.labelValueLengthLimit > 0 {
 			valueLength := len(l.Value)
 			if valueLength > limits.labelValueLengthLimit {
-				return fmt.Errorf("label_value_length_limit exceeded (metric: %.50s, label name: %.50s, value: %.50q, length: %d, limit: %d)", met, l.Name, l.Value, valueLength, limits.labelValueLengthLimit)
+				return fmt.Errorf("%w (metric: %.50s, label name: %.50s, value: %.50q, length: %d, limit: %d)", errLabelValueLengthLimit, met, l.Name, l.Value, valueLength, limits.labelValueLengthLimit)
 			}
 		}
 		return nil
@@ -728,12 +730,7 @@ func resolveConflictingExposedLabels(lb *labels.Builder, conflictingExposedLabel
 
 func mutateReportSampleLabels(lset labels.Labels, target *Target) labels.Labels {
 	lb := labels.NewBuilder(lset)
-
-	target.LabelsRange(func(l labels.Label) {
-		lb.Set(model.ExportedLabelPrefix+l.Name, lset.Get(l.Name))
-		lb.Set(l.Name, l.Value)
-	})
-
+	applyTargetLabels(lb, lset, target, false)
 	return lb.Labels()
 }
 
@@ -798,9 +795,22 @@ type targetScraper struct {
 }
 
 var (
-	errBodySizeLimit  = errors.New("body size limit exceeded")
-	errZstdNotEnabled = errors.New(`received a zstd-compressed response, but the "zstd-scrape" feature flag is not enabled`)
+	errBodySizeLimit         = errors.New("body size limit exceeded")
+	errTargetLimit           = errors.New("target_limit exceeded")
+	errLabelLimit            = errors.New("label_limit exceeded")
+	errLabelNameLengthLimit  = errors.New("label_name_length_limit exceeded")
+	errLabelValueLengthLimit = errors.New("label_value_length_limit exceeded")
+	errZstdNotEnabled        = errors.New(`received a zstd-compressed response, but the "zstd-scrape" feature flag is not enabled`)
 )
+
+type httpStatusError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("server returned HTTP status %s", e.Status)
+}
 
 const zstdMaxWindowSize = 8 << 20
 
@@ -878,7 +888,7 @@ func (s *targetScraper) readResponse(_ context.Context, resp *http.Response, w i
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("server returned HTTP status %s", resp.Status)
+		return "", &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 
 	if s.bodySizeLimit <= 0 {
@@ -1110,6 +1120,11 @@ type scrapeCache struct {
 	pendingOldSize int
 	pendingHelp    []byte
 	pendingUnit    []byte
+
+	// lastScrapeFailedArea tracks the active scrapes_failed area label for staleness
+	// emission when extra_scrape_metrics is enabled. Stored on scrapeCache so it is
+	// preserved across config reloads that reuse the cache.
+	lastScrapeFailedArea scrapeFailureArea
 
 	metrics *scrapeMetrics
 }
@@ -2964,10 +2979,59 @@ func (sl *scrapeLoop) checkAddError(met []byte, exemplars []exemplar.Exemplar, e
 }
 
 // reportSample represents automatically generated timeseries documented in
-// https://prometheus.io/docs/concepts/jobs_instances/#automatically-generated-labels-and-time-series
+// https://prometheus.io/docs/concepts/jobs_instances/#automatically-generated-labels-and-time-series.
 type reportSample struct {
 	metadata.Metadata
+	// name is the metric name suffixed with the invalid \xff unicode rune to avoid
+	// collisions with scraped metrics in the cache.
 	name []byte
+	// cacheKey, if non-empty, is used instead of name for scrapeCache lookups
+	// (also suffixed with \xff). Used for report metrics that carry extra labels.
+	cacheKey []byte
+	// label, if non-empty, is added to the metric's label set.
+	label labels.Label
+}
+
+type scrapeFailureArea uint8
+
+const (
+	scrapeFailureAreaNone scrapeFailureArea = iota
+	scrapeFailureAreaTimeout
+	scrapeFailureAreaScrapeLimit
+	scrapeFailureAreaClientHTTPError
+	scrapeFailureAreaServerHTTPError
+	scrapeFailureAreaDNSError
+	scrapeFailureAreaConnectionRefused
+	scrapeFailureAreaTLSError
+	scrapeFailureAreaNetworkError
+	scrapeFailureAreaOther
+)
+
+var scrapeFailedMetadata = metadata.Metadata{
+	Type: model.MetricTypeGauge,
+	Help: "The failure reason for the last scrape. The 'area' label indicates the failure reason.",
+	Unit: "",
+}
+
+func newScrapeFailedMetric(area string) reportSample {
+	return reportSample{
+		name:     []byte("scrapes_failed" + "\xff"),
+		cacheKey: []byte("scrapes_failed_" + area + "\xff"),
+		label:    labels.Label{Name: "area", Value: area},
+		Metadata: scrapeFailedMetadata,
+	}
+}
+
+var scrapeFailedMetrics = [...]reportSample{
+	scrapeFailureAreaTimeout:           newScrapeFailedMetric("timeout"),
+	scrapeFailureAreaScrapeLimit:       newScrapeFailedMetric("scrape_limit"),
+	scrapeFailureAreaClientHTTPError:   newScrapeFailedMetric("client_http_error"),
+	scrapeFailureAreaServerHTTPError:   newScrapeFailedMetric("server_http_error"),
+	scrapeFailureAreaDNSError:          newScrapeFailedMetric("dns_error"),
+	scrapeFailureAreaConnectionRefused: newScrapeFailedMetric("connection_refused"),
+	scrapeFailureAreaTLSError:          newScrapeFailedMetric("tls_error"),
+	scrapeFailureAreaNetworkError:      newScrapeFailedMetric("network_error"),
+	scrapeFailureAreaOther:             newScrapeFailedMetric("other"),
 }
 
 // The constants are suffixed with the invalid \xff unicode rune to avoid collisions
@@ -3075,6 +3139,19 @@ func (sl *scrapeLoop) report(app scrapeLoopAppendAdapter, start time.Time, durat
 		if err = app.addReportSample(scrapeBodySizeBytesMetric, ts, float64(bytes), b, false); err != nil {
 			return err
 		}
+		var activeArea scrapeFailureArea
+		if scrapeErr != nil {
+			activeArea = classifyScrapeError(scrapeErr)
+			if err = app.addReportSample(scrapeFailedMetrics[activeArea], ts, 1.0, b, false); err != nil {
+				return err
+			}
+		}
+		if sl.cache.lastScrapeFailedArea != scrapeFailureAreaNone && sl.cache.lastScrapeFailedArea != activeArea {
+			if err = app.addReportSample(scrapeFailedMetrics[sl.cache.lastScrapeFailedArea], ts, math.Float64frombits(value.StaleNaN), b, true); err != nil {
+				return err
+			}
+		}
+		sl.cache.lastScrapeFailedArea = activeArea
 	}
 	return err
 }
@@ -3109,12 +3186,107 @@ func (sl *scrapeLoop) reportStale(app scrapeLoopAppendAdapter, start time.Time) 
 		if err = app.addReportSample(scrapeBodySizeBytesMetric, ts, stale, b, true); err != nil {
 			return err
 		}
+		if sl.cache.lastScrapeFailedArea != scrapeFailureAreaNone {
+			if err = app.addReportSample(scrapeFailedMetrics[sl.cache.lastScrapeFailedArea], ts, stale, b, true); err != nil {
+				return err
+			}
+			sl.cache.lastScrapeFailedArea = scrapeFailureAreaNone
+		}
 	}
 	return err
 }
 
+func classifyScrapeError(err error) scrapeFailureArea {
+	if isTimeoutError(err) {
+		return scrapeFailureAreaTimeout
+	}
+	if errors.Is(err, errBodySizeLimit) ||
+		errors.Is(err, errSampleLimit) ||
+		errors.Is(err, errBucketLimit) ||
+		errors.Is(err, errLabelLimit) ||
+		errors.Is(err, errLabelNameLengthLimit) ||
+		errors.Is(err, errLabelValueLengthLimit) ||
+		errors.Is(err, errTargetLimit) {
+		return scrapeFailureAreaScrapeLimit
+	}
+	if httpErr, ok := errors.AsType[*httpStatusError](err); ok {
+		if httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
+			return scrapeFailureAreaClientHTTPError
+		}
+		if httpErr.StatusCode >= 500 && httpErr.StatusCode < 600 {
+			return scrapeFailureAreaServerHTTPError
+		}
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return scrapeFailureAreaDNSError
+	}
+	if isConnectionRefused(err) {
+		return scrapeFailureAreaConnectionRefused
+	}
+	if isTLSError(err) {
+		return scrapeFailureAreaTLSError
+	}
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return scrapeFailureAreaNetworkError
+	}
+	return scrapeFailureAreaOther
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || isPlatformTimeoutError(err) {
+		return true
+	}
+	// Walk nested net.Error values because (*url.Error).Timeout and (*net.OpError).Timeout
+	// check only their direct Err field without unwrapping intermediate fmt.Errorf wrappers.
+	for cur := err; cur != nil; {
+		netErr, ok := errors.AsType[net.Error](cur)
+		if !ok {
+			break
+		}
+		if netErr.Timeout() {
+			return true
+		}
+		cur = errors.Unwrap(netErr)
+	}
+	return false
+}
+
+func isTLSError(err error) bool {
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	// Go's crypto/tls reports TCP TLS alerts (for example, "remote error: tls: bad certificate"
+	// and "local error: tls: unexpected message") as *net.OpError with an empty Net field and
+	// an unexported tls.alert error. Walk nested *net.OpError errors so an outer proxyconnect
+	// *net.OpError does not shadow an inner TLS alert.
+	for cur := err; cur != nil; {
+		netOpErr, ok := errors.AsType[*net.OpError](cur)
+		if !ok {
+			break
+		}
+		if netOpErr.Net == "" && (netOpErr.Op == "local error" || netOpErr.Op == "remote error") {
+			return true
+		}
+		cur = netOpErr.Unwrap()
+	}
+	return false
+}
+
 func (sl *scrapeLoopAppender) addReportSample(s reportSample, t int64, v float64, b *labels.Builder, rejectOOO bool) (err error) {
-	metHash, ce, ok, _ := sl.cache.get(s.name)
+	cacheKey := s.cacheKey
+	if len(cacheKey) == 0 {
+		cacheKey = s.name
+	}
+	metHash, ce, ok, _ := sl.cache.get(cacheKey)
 	var ref storage.SeriesRef
 	var lset labels.Labels
 	if ok {
@@ -3126,6 +3298,9 @@ func (sl *scrapeLoopAppender) addReportSample(s reportSample, t int64, v float64
 		// We have to drop it when building the actual metric.
 		b.Reset(labels.EmptyLabels())
 		b.Set(model.MetricNameLabel, string(s.name[:len(s.name)-1]))
+		if s.label.Name != "" {
+			b.Set(s.label.Name, s.label.Value)
+		}
 		lset = sl.reportSampleMutator(b.Labels())
 	}
 

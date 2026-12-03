@@ -594,7 +594,11 @@ loop:
 }
 
 func (sl *scrapeLoopAppenderV2) addReportSample(s reportSample, t int64, v float64, b *labels.Builder, rejectOOO bool) (err error) {
-	metHash, ce, ok, _ := sl.cache.get(s.name)
+	cacheKey := s.cacheKey
+	if len(cacheKey) == 0 {
+		cacheKey = s.name
+	}
+	metHash, ce, ok, _ := sl.cache.get(cacheKey)
 	var ref storage.SeriesRef
 	var lset labels.Labels
 	if ok {
@@ -606,6 +610,9 @@ func (sl *scrapeLoopAppenderV2) addReportSample(s reportSample, t int64, v float
 		// We have to drop it when building the actual metric.
 		b.Reset(labels.EmptyLabels())
 		b.Set(model.MetricNameLabel, string(s.name[:len(s.name)-1]))
+		if s.label.Name != "" {
+			b.Set(s.label.Name, s.label.Value)
+		}
 		lset = sl.reportSampleMutator(b.Labels())
 	}
 
